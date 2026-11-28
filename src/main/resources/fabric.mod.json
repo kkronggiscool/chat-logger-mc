@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "chatlogger",
+  "version": "${version}",
+  "name": "Chat Logger",
+  "description": "Client-side mod that logs server chat to JSON files (Documents/<server ip>.json) on command.",
+  "authors": [],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["dev.chatlogger.ChatLoggerMod"]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "fabric-api": "*",
+    "minecraft": ">=1.21.11 <1.22",
+    "java": ">=21"
+  }
+}
