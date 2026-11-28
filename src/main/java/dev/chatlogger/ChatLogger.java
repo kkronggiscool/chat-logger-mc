@@ -29,7 +29,14 @@ public final class ChatLogger {
     private static final Logger LOGGER = LoggerFactory.getLogger("chatlogger");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
     // "<Name> message" style lines
-    private static final Pattern PLAYER_LINE = Pattern.compile("^<([^>]{1,40})> (.*)$", Pattern.DOTALL);
+    // Optional prefix (rank/tags), then "<Name> message"
+    private static final Pattern PLAYER_LINE = Pattern.compile("^.{0,60}?<([^<>\\s]{1,32})>\\s*(.*)$", Pattern.DOTALL);
+    // Legacy formatting codes: section sign + any character
+    private static final Pattern FORMAT_CODES = Pattern.compile("\u00a7.");
+
+    private static String clean(String s) {
+        return FORMAT_CODES.matcher(s).replaceAll("").replace("\u00a7", "").trim();
+    }
 
     private static String serverKey;
     private static Path file;
@@ -115,24 +122,28 @@ public final class ChatLogger {
     public static synchronized void record(String username, String text, String type, Instant timestamp) {
         if (!isActive() || text == null) return;
 
-        String user = username == null ? "" : username;
-        String content = text;
+        String user = username == null ? "" : clean(username);
+        String content = clean(text);
+        String kind = type;
 
         if (user.isEmpty()) {
-            Matcher m = PLAYER_LINE.matcher(text);
+            Matcher m = PLAYER_LINE.matcher(content);
             if (m.matches()) {
                 user = m.group(1);
-                content = m.group(2);
+                content = m.group(2).trim();
+                kind = "CHAT"; // a player's chat line delivered as a system message
+            } else {
+                kind = "SYSTEM";
             }
-        } else if (content.startsWith("<" + user + "> ")) {
-            content = content.substring(user.length() + 3);
+        } else if (content.startsWith("<" + user + ">")) {
+            content = content.substring(user.length() + 2).trim();
         }
 
         JsonObject o = new JsonObject();
         o.addProperty("username", user);
         o.addProperty("message", content);
         o.addProperty("timestamp", (timestamp != null ? timestamp : Instant.now()).toString());
-        o.addProperty("type", type);
+        o.addProperty("type", kind);
         entries.add(o);
         newEntries++;
         dirty = true;
