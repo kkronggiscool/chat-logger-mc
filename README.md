@@ -5,7 +5,7 @@ Commands:
 - `/chatlog stop`   – stop and save
 - `/chatlog status`
 
-Files: `%USERPROFILE%\Documents\<server-ip>.json` (e.g. `donutsmp.net.json`), a JSON array of
+Files: `%USERPROFILE%\Documents\<server-ip>.jsonl` (e.g. `donutsmp.net.jsonl`), JSON Lines: one object per line:
 `{ "username", "message", "timestamp" (ISO-8601 UTC), "type" ("CHAT" | "SYSTEM") }`.
 
 Logging also saves every 30s, and stops+saves on disconnect / game close.

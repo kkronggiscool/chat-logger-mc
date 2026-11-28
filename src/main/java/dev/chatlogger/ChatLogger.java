@@ -2,7 +2,6 @@ package dev.chatlogger;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
-import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import net.minecraft.client.Minecraft;
@@ -11,40 +10,40 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.io.Reader;
-import java.io.Writer;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Holds the active logging session and handles JSON persistence. */
+/** Holds the active logging session and appends JSON Lines (one JSON object per line). */
 public final class ChatLogger {
     private static final Logger LOGGER = LoggerFactory.getLogger("chatlogger");
-    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
-    // "<Name> message" style lines
+    private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create(); // compact = single line
     // Optional prefix (rank/tags), then "<Name> message"
     private static final Pattern PLAYER_LINE = Pattern.compile("^.{0,60}?<([^<>\\s]{1,32})>\\s*(.*)$", Pattern.DOTALL);
     // Legacy formatting codes: section sign + any character
-    private static final Pattern FORMAT_CODES = Pattern.compile("\u00a7.");
-
-    private static String clean(String s) {
-        return FORMAT_CODES.matcher(s).replaceAll("").replace("\u00a7", "").trim();
-    }
+    private static final Pattern FORMAT_CODES = Pattern.compile("§.");
 
     private static String serverKey;
     private static Path file;
-    private static JsonArray entries;
+    private static List<String> pending;
+    private static boolean needLeadingNewline;
+    private static int existingCount;
     private static int newEntries;
-    private static boolean dirty;
 
     private ChatLogger() {}
+
+    private static String clean(String s) {
+        return FORMAT_CODES.matcher(s).replaceAll("").replace("§", "").trim();
+    }
 
     public static synchronized boolean isActive() {
         return serverKey != null;
@@ -58,22 +57,32 @@ public final class ChatLogger {
         if (key == null) {
             return "You must be connected to a multiplayer server.";
         }
-        Path path = logDirectory().resolve(key + ".json");
-        JsonArray loaded;
+        Path dir = logDirectory();
+        Path path = dir.resolve(key + ".jsonl");
+        int count;
+        boolean newline = false;
         try {
-            Files.createDirectories(path.getParent());
-            loaded = load(path);
+            Files.createDirectories(dir);
+            migrateOldJson(dir.resolve(key + ".json"), path);
+            count = 0;
+            if (Files.exists(path)) {
+                for (String line : Files.readAllLines(path, StandardCharsets.UTF_8)) {
+                    if (!line.isBlank()) count++;
+                }
+                newline = endsWithoutNewline(path);
+            }
         } catch (IOException e) {
             LOGGER.error("Could not prepare {}", path, e);
             return "Could not read " + path + ": " + e.getMessage();
         }
         serverKey = key;
         file = path;
-        entries = loaded;
+        pending = new ArrayList<>();
+        needLeadingNewline = newline;
+        existingCount = count;
         newEntries = 0;
-        dirty = false;
-        return (loaded.isEmpty() ? "Started logging " : "Continuing log for ") + key
-                + " (" + loaded.size() + " existing messages) -> " + path;
+        return (count == 0 ? "Started logging " : "Continuing log for ") + key
+                + " (" + count + " existing messages) -> " + path;
     }
 
     public static synchronized String stop() {
@@ -83,9 +92,9 @@ public final class ChatLogger {
         String key = serverKey;
         Path path = file;
         int added = newEntries;
-        int total = entries.size();
+        int total = existingCount + newEntries;
         try {
-            save();
+            flush();
         } catch (IOException e) {
             LOGGER.error("Failed to save {}", path, e);
             return "Failed to save " + path + ": " + e.getMessage() + " (still logging, will retry)";
@@ -98,7 +107,7 @@ public final class ChatLogger {
     public static synchronized void stopAndSave() {
         if (!isActive()) return;
         try {
-            save();
+            flush();
         } catch (IOException e) {
             LOGGER.error("Failed to save {}", file, e);
         }
@@ -106,9 +115,9 @@ public final class ChatLogger {
     }
 
     public static synchronized void autosave() {
-        if (!isActive() || !dirty) return;
+        if (!isActive() || pending.isEmpty()) return;
         try {
-            save();
+            flush();
         } catch (IOException e) {
             LOGGER.error("Autosave failed for {}", file, e);
         }
@@ -116,7 +125,8 @@ public final class ChatLogger {
 
     public static synchronized String status() {
         if (!isActive()) return "Not logging.";
-        return "Logging " + serverKey + " - " + newEntries + " new this session, " + entries.size() + " total -> " + file;
+        return "Logging " + serverKey + " - " + newEntries + " new this session, "
+                + (existingCount + newEntries) + " total -> " + file;
     }
 
     public static synchronized void record(String username, String text, String type, Instant timestamp) {
@@ -144,9 +154,8 @@ public final class ChatLogger {
         o.addProperty("message", content);
         o.addProperty("timestamp", (timestamp != null ? timestamp : Instant.now()).toString());
         o.addProperty("type", kind);
-        entries.add(o);
+        pending.add(GSON.toJson(o));
         newEntries++;
-        dirty = true;
     }
 
     // ---- internals ----
@@ -154,9 +163,10 @@ public final class ChatLogger {
     private static void clear() {
         serverKey = null;
         file = null;
-        entries = null;
+        pending = null;
+        needLeadingNewline = false;
+        existingCount = 0;
         newEntries = 0;
-        dirty = false;
     }
 
     private static Path logDirectory() {
@@ -179,32 +189,44 @@ public final class ChatLogger {
         return ip.isEmpty() ? null : ip;
     }
 
-    private static JsonArray load(Path path) throws IOException {
-        if (!Files.exists(path)) return new JsonArray();
-        try (Reader r = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
-            JsonElement el = GSON.fromJson(r, JsonElement.class);
-            if (el == null) return new JsonArray();
-            if (el.isJsonArray()) return el.getAsJsonArray();
-            throw new IllegalStateException("root is not an array");
-        } catch (RuntimeException e) {
-            // Never overwrite a file we can't parse: move it aside first.
-            Path backup = path.resolveSibling(path.getFileName() + ".corrupt-" + System.currentTimeMillis());
-            Files.move(path, backup, StandardCopyOption.REPLACE_EXISTING);
-            LOGGER.warn("Existing log was unreadable; moved to {}", backup, e);
-            return new JsonArray();
+    /** True if the file is non-empty and its last byte is not a newline (e.g. crash mid-write). */
+    private static boolean endsWithoutNewline(Path path) throws IOException {
+        try (RandomAccessFile f = new RandomAccessFile(path.toFile(), "r")) {
+            if (f.length() == 0) return false;
+            f.seek(f.length() - 1);
+            int last = f.read();
+            return last != '\n';
         }
     }
 
-    private static void save() throws IOException {
-        Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-        try (Writer w = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) {
-            GSON.toJson(entries, w);
+    /**
+     * One-time conversion: if an old pretty-printed "<server>.json" array exists and no .jsonl does,
+     * write its entries to the .jsonl. The old file is left untouched.
+     */
+    private static void migrateOldJson(Path oldFile, Path newFile) throws IOException {
+        if (!Files.exists(oldFile) || Files.exists(newFile)) return;
+        try (var r = Files.newBufferedReader(oldFile, StandardCharsets.UTF_8)) {
+            JsonElement el = GSON.fromJson(r, JsonElement.class);
+            if (el == null || !el.isJsonArray()) return;
+            List<String> lines = new ArrayList<>();
+            for (JsonElement e : el.getAsJsonArray()) {
+                lines.add(GSON.toJson(e));
+            }
+            Files.write(newFile, lines, StandardCharsets.UTF_8);
+            LOGGER.info("Converted {} entries from {} to {}", lines.size(), oldFile, newFile);
+        } catch (RuntimeException e) {
+            LOGGER.warn("Could not convert old log {}; leaving it alone", oldFile, e);
         }
-        try {
-            Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
-        }
-        dirty = false;
+    }
+
+    private static void flush() throws IOException {
+        if (pending.isEmpty()) return;
+        StringBuilder sb = new StringBuilder();
+        if (needLeadingNewline) sb.append('\n');
+        for (String line : pending) sb.append(line).append('\n');
+        Files.writeString(file, sb.toString(), StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        needLeadingNewline = false;
+        pending.clear();
     }
 }
